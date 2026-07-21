@@ -1,0 +1,126 @@
+job:
+  type: risk_analytics
+
+source:
+  tables:
+    - gold.mart_customer_360
+    - silver.dim_loan
+    - silver.dim_deposit
+    - silver.fact_txn_account
+    - silver.fact_card_txn
+
+target:
+  catalog: lakehouse
+  schema: gold
+  table: customer_clv_summary
+
+upstream_flags:
+  - gold_mart360_dag
+
+sql: |
+  -- Historical CLV (backward-looking, không dùng ML) - công thức:
+  --   historical_clv = (annual_loan_interest_revenue + annual_deposit_spread_revenue)
+  --                     * tenure_years
+  --                     + lifetime_txn_fee_revenue
+  --
+  -- Không có bảng phí/doanh thu riêng trong data model này, nên dùng 2 rate
+  -- thật có sẵn (dim_loan.interest_rate, dim_deposit.interest_rate) cộng 1
+  -- giả định rõ ràng (phí bình quân/giao dịch) thay vì tự bịa toàn bộ công thức:
+  --   - annual_loan_interest_revenue: outstanding_balance * interest_rate
+  --     (chỉ tính khoản ACTIVE/OVERDUE - khoản CLOSED/WRITTEN_OFF không còn sinh lãi)
+  --   - annual_deposit_spread_revenue: principal_amount * (lãi suất cho vay
+  --     bình quân toàn danh mục - lãi suất tiền gửi), phần chênh lệch (NIM)
+  --     ngân hàng hưởng khi tái cho vay tiền gửi huy động được. Dùng
+  --     GREATEST(...,0) để tránh spread âm nếu lãi suất gửi cao hơn benchmark.
+  --   - lifetime_txn_fee_revenue: tổng số giao dịch (tài khoản + thẻ) toàn
+  --     thời gian * phí giả định 5.000 VND/giao dịch (ASSUMED_FEE_PER_TXN
+  --     bên dưới - chỉnh lại theo biểu phí thật khi có).
+  --
+  -- clv_tier: NTILE(4) theo historical_clv_estimate giảm dần, map sang
+  -- VIP/HIGH/MEDIUM/LOW - tự cân theo phân bố thực tế thay vì ngưỡng cứng.
+
+  WITH loan_revenue AS (
+      SELECT
+          customer_id,
+          SUM(outstanding_balance * interest_rate / 100.0) AS annual_loan_interest_revenue
+      FROM lakehouse.silver.dim_loan
+      WHERE loan_status IN ('ACTIVE', 'OVERDUE')
+      GROUP BY customer_id
+  ),
+
+  portfolio_benchmark AS (
+      SELECT AVG(interest_rate) AS avg_loan_rate
+      FROM lakehouse.silver.dim_loan
+      WHERE loan_status IN ('ACTIVE', 'OVERDUE')
+  ),
+
+  deposit_revenue AS (
+      SELECT
+          d.customer_id,
+          SUM(
+              d.principal_amount
+              * GREATEST(pb.avg_loan_rate - d.interest_rate, 0) / 100.0
+          ) AS annual_deposit_spread_revenue
+      FROM lakehouse.silver.dim_deposit d
+      CROSS JOIN portfolio_benchmark pb
+      WHERE d.status = 'ACTIVE'
+      GROUP BY d.customer_id
+  ),
+
+  lifetime_txn AS (
+      SELECT customer_id, COUNT(*) AS lifetime_txn_count
+      FROM (
+          SELECT customer_id FROM lakehouse.silver.fact_txn_account
+          UNION ALL
+          SELECT customer_id FROM lakehouse.silver.fact_card_txn
+      ) all_txn
+      GROUP BY customer_id
+  ),
+
+  clv_base AS (
+      SELECT
+          m.customer_id,
+          m.customer_sk,
+          m.customer_segment,
+          m.register_date,
+          ROUND(datediff(DATE '{{ cob_dt }}', m.register_date) / 365.0, 2) AS tenure_years,
+          COALESCE(lr.annual_loan_interest_revenue, 0)                     AS annual_loan_interest_revenue,
+          COALESCE(dr.annual_deposit_spread_revenue, 0)                    AS annual_deposit_spread_revenue,
+          COALESCE(lt.lifetime_txn_count, 0) * 5000                        AS lifetime_txn_fee_revenue,
+          m.aum_total
+      FROM lakehouse.gold.mart_customer_360 m
+      LEFT JOIN loan_revenue lr    ON m.customer_id = lr.customer_id
+      LEFT JOIN deposit_revenue dr ON m.customer_id = dr.customer_id
+      LEFT JOIN lifetime_txn lt    ON m.customer_id = lt.customer_id
+      WHERE m.cob_dt = DATE '{{ cob_dt }}'
+  ),
+
+  clv_scored AS (
+      SELECT
+          *,
+          ROUND(
+              (annual_loan_interest_revenue + annual_deposit_spread_revenue) * tenure_years
+              + lifetime_txn_fee_revenue
+          , 2) AS historical_clv_estimate
+      FROM clv_base
+  )
+
+  SELECT
+      customer_id,
+      customer_sk,
+      customer_segment,
+      register_date,
+      tenure_years,
+      ROUND(annual_loan_interest_revenue, 2)  AS annual_loan_interest_revenue,
+      ROUND(annual_deposit_spread_revenue, 2) AS annual_deposit_spread_revenue,
+      ROUND(lifetime_txn_fee_revenue, 2)      AS lifetime_txn_fee_revenue,
+      historical_clv_estimate,
+      CASE NTILE(4) OVER (ORDER BY historical_clv_estimate DESC)
+          WHEN 1 THEN 'VIP'
+          WHEN 2 THEN 'HIGH'
+          WHEN 3 THEN 'MEDIUM'
+          ELSE 'LOW'
+      END AS clv_tier,
+      aum_total,
+      DATE '{{ cob_dt }}' AS cob_dt
+  FROM clv_scored

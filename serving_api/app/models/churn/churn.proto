@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package churn;
+
+service ChurnPredictionService {
+  rpc PredictChurn (ChurnRequest) returns (ChurnResponse);
+  rpc HealthCheck (HealthRequest) returns (HealthResponse);
+}
+
+message ChurnRequest {
+  int64 customer_id = 1;
+}
+
+message ChurnResponse {
+  int64 customer_id = 1;
+  double churn_probability = 2;
+  string risk_level = 3;
+  string model_version = 4;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  string model_version = 2;
+}

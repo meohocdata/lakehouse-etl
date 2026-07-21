@@ -1,0 +1,58 @@
+job:
+  type: risk_analytics
+
+source:
+  tables:
+    - silver.dim_loan
+
+target:
+  catalog: lakehouse
+  schema: gold
+  table: loan_portfolio_risk_summary
+
+upstream_flags:
+  - silver.dim_loan
+
+sql: |
+  -- dim_loan không có cột cob_dt (bảng trạng thái hiện tại, không phải
+  -- snapshot theo ngày) - job này chụp trạng thái hiện tại và gán nhãn
+  -- cob_dt = ngày chạy job, giống các bảng gold khác.
+  --
+  -- Quy ước NPL = OVERDUE + WRITTEN_OFF (đã chốt với business).
+  -- Mẫu số npl_ratio loại trừ CLOSED (đã tất toán bình thường, không
+  -- thuộc rủi ro danh mục đang hoạt động).
+  SELECT
+      branch_code,
+      COUNT(*)                                                              AS total_loans,
+      COALESCE(SUM(outstanding_balance), 0)                                 AS total_outstanding,
+
+      COUNT(CASE WHEN loan_status = 'ACTIVE' THEN 1 END)                    AS active_count,
+      COALESCE(SUM(CASE WHEN loan_status = 'ACTIVE'
+                         THEN outstanding_balance ELSE 0 END), 0)           AS active_outstanding,
+
+      COUNT(CASE WHEN loan_status = 'OVERDUE' THEN 1 END)                   AS overdue_count,
+      COALESCE(SUM(CASE WHEN loan_status = 'OVERDUE'
+                         THEN outstanding_balance ELSE 0 END), 0)           AS overdue_outstanding,
+
+      COUNT(CASE WHEN loan_status = 'WRITTEN_OFF' THEN 1 END)               AS written_off_count,
+      COALESCE(SUM(CASE WHEN loan_status = 'WRITTEN_OFF'
+                         THEN outstanding_balance ELSE 0 END), 0)           AS written_off_outstanding,
+
+      COUNT(CASE WHEN loan_status = 'CLOSED' THEN 1 END)                    AS closed_count,
+
+      COUNT(CASE WHEN loan_status IN ('OVERDUE', 'WRITTEN_OFF') THEN 1 END) AS npl_count,
+      COALESCE(SUM(CASE WHEN loan_status IN ('OVERDUE', 'WRITTEN_OFF')
+                         THEN outstanding_balance ELSE 0 END), 0)           AS npl_outstanding,
+
+      ROUND(
+          COALESCE(SUM(CASE WHEN loan_status IN ('OVERDUE', 'WRITTEN_OFF')
+                             THEN outstanding_balance ELSE 0 END), 0)
+          / NULLIF(SUM(CASE WHEN loan_status != 'CLOSED'
+                            THEN outstanding_balance ELSE 0 END), 0)
+      , 6)                                                                  AS npl_ratio,
+
+      ROUND(AVG(interest_rate), 2)                                          AS avg_interest_rate,
+
+      DATE '{{ cob_dt }}'                                                   AS cob_dt
+  FROM lakehouse.silver.dim_loan
+  GROUP BY branch_code

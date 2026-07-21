@@ -1,0 +1,12 @@
+.venv
+data_generator/.venv
+data_generator
+docs
+notebooks
+sql_templates
+ddl
+airflow
+docker
+.git
+**/__pycache__
+**/*.pyc

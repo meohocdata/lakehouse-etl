@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package nbo;
+
+service NBOPredictionService {
+  rpc PredictNBO (NBORequest) returns (NBOResponse);
+  rpc HealthCheck (HealthRequest) returns (HealthResponse);
+}
+
+message NBORequest {
+  int64 customer_id = 1;
+}
+
+message NBOResponse {
+  int64 customer_id = 1;
+  string recommended_product = 2;   // rỗng nếu khách đã có đủ cả 3 sản phẩm
+  double recommended_score = 3;
+  map<string, double> scores = 4;
+  map<string, bool> already_has = 5;
+  map<string, string> model_versions = 6;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  map<string, string> model_versions = 2;
+}
